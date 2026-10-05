@@ -57,12 +57,12 @@ const ALPACA_DATA      = "https://data.alpaca.markets";
 // they can never drift apart again (the banner was stale at v11.8 while the app was v11.27).
 // Bump this for every pushed production-facing change; /status and the dashboard
 // expose it so a Railway deployment can be verified without inspecting logs.
-const APP_VERSION      = "11.40-time-progress-late-delta";
+const APP_VERSION      = "11.41-progress-cooldown-exec-journal";
 // A stable cohort tag, deliberately separate from the display version. Every new
 // journal row carries it, so the 2DTE/immediate-strike strategy can be measured
 // without mixing it with the historical 0DTE/GEX-strike records.
 const STRATEGY_ID      = process.env.STRATEGY_ID || "orb-2dte-immediate-v1";
-const JOURNAL_SCHEMA_VERSION = 2;
+const JOURNAL_SCHEMA_VERSION = 3;
 const STRATEGY_RUN_ID  = "run_"+crypto.randomUUID();
 const ACCOUNT_SIZE     = parseFloat(process.env.ACCOUNT_SIZE     || "100000");
 const PORT             = parseInt(process.env.PORT               || "3001");
@@ -91,12 +91,18 @@ let TRAIL_TRIGGER_PCT     = parseFloat(process.env.TRAIL_TRIGGER_PCT     || "0.5
 let TRAIL_DISTANCE_PCT    = parseFloat(process.env.TRAIL_DISTANCE_PCT    || "0.20"); // trail this far below peak (overridden by $ if set)
 let TRAIL_TRIGGER_DOLLARS = parseFloat(process.env.TRAIL_TRIGGER_DOLLARS || "0");    // > 0: use $ gain to trigger instead of %
 let TRAIL_DISTANCE_DOLLARS= parseFloat(process.env.TRAIL_DISTANCE_DOLLARS|| "0");    // > 0: trail $ below peak instead of %
-// Close a position that has not proven momentum by reaching its fill-time trail trigger.
+// Close a position that has not proven momentum by reaching its separate progress threshold.
 // 75 minutes sits within the requested 60–90 minute window; 0 disables the protection.
 let TIME_PROGRESS_EXIT_MINS = parseInt(process.env.TIME_PROGRESS_EXIT_MINS || "75");
+// Separate from the runner's trailing-stop trigger: a trade only needs modest
+// early momentum (+15% by default), not the larger runner activation gain.
+let TIME_PROGRESS_REQUIRED_PCT = parseFloat(process.env.TIME_PROGRESS_REQUIRED_PCT || "0.15");
 // After 14:30 ET, compare T+1 and T+2 contracts and choose the delta nearest this target.
 let LATE_EXPIRY_TARGET_DELTA = parseFloat(process.env.LATE_EXPIRY_TARGET_DELTA || "0.50");
 let MAX_OPTION_SPREAD_PCT = parseFloat(process.env.MAX_OPTION_SPREAD_PCT || "0.15"); // reject illiquid contracts
+// Short premium reversals were v11.40's primary loss source. This can tighten,
+// but never widen, the configured initial option stop for short entries.
+let SHORT_PREMIUM_STOP_PCT = parseFloat(process.env.SHORT_PREMIUM_STOP_PCT || "0.20");
 let GEX_BUFFER         = parseFloat(process.env.GEX_BUFFER       || "1.0");
 // GEX remains fetched and journaled, but never controls entries, classification,
 // sizing, targets, or exits unless this is deliberately switched OFF later.
@@ -107,6 +113,10 @@ let RSI_LONG_MAX       = parseFloat(process.env.RSI_LONG_MAX  || "65"); // RSI c
 let RSI_SHORT_MIN      = parseFloat(process.env.RSI_SHORT_MIN || "35"); // RSI floor for SHORT entries (avoid oversold)
 let DIRECTION_COOLDOWN = (process.env.DIRECTION_COOLDOWN || "ON").toUpperCase(); // ON/OFF — block direction after 2 consecutive stops
 let DIRECTION_COOLDOWN_MINS = parseInt(process.env.DIRECTION_COOLDOWN_MINS || "60");
+// Every losing exit, including a time-progress exit, pauses that same direction.
+let LOSS_REENTRY_COOLDOWN_MINS = parseInt(process.env.LOSS_REENTRY_COOLDOWN_MINS || "60");
+// Independent of the global daily cap: prevents repeated attempts in one direction.
+let MAX_SAME_DIRECTION_TRADES_DAY = parseInt(process.env.MAX_SAME_DIRECTION_TRADES_DAY || "2");
 // Market mode auto-classifier — defaults ON; set OFF (env var or Settings tab) to classify+log only
 let MARKET_MODE_AUTO = (process.env.MARKET_MODE_AUTO || "ON").toUpperCase(); // ON | OFF
 // Optional hard override (skips classifier entirely when set)
@@ -126,8 +136,10 @@ const SETTINGS_SCHEMA = {
   TRAIL_TRIGGER_DOLLARS: { type:"number", min:0,    max:50,   set:v=>TRAIL_TRIGGER_DOLLARS=v },
   TRAIL_DISTANCE_DOLLARS:{ type:"number", min:0,    max:50,   set:v=>TRAIL_DISTANCE_DOLLARS=v },
   TIME_PROGRESS_EXIT_MINS:{ type:"number", min:0,    max:240,  integer:true, set:v=>TIME_PROGRESS_EXIT_MINS=v },
+  TIME_PROGRESS_REQUIRED_PCT:{ type:"number", min:0.01,max:1, set:v=>TIME_PROGRESS_REQUIRED_PCT=v },
   LATE_EXPIRY_TARGET_DELTA:{ type:"number", min:0.05,max:0.95, set:v=>LATE_EXPIRY_TARGET_DELTA=v },
   MAX_OPTION_SPREAD_PCT:{ type:"number", min:0.01, max:1,     set:v=>MAX_OPTION_SPREAD_PCT=v },
+  SHORT_PREMIUM_STOP_PCT:{ type:"number", min:0.05, max:0.95, set:v=>SHORT_PREMIUM_STOP_PCT=v },
   GEX_BUFFER:            { type:"number", min:0,    max:20,   set:v=>GEX_BUFFER=v },
   GEX_OBSERVATION_ONLY:  { type:"enum",   values:["ON","OFF"], set:v=>GEX_OBSERVATION_ONLY=v },
   SIGNAL_MODE:           { type:"enum",   values:["MODERATE","STRICT"], set:v=>SIGNAL_MODE=v },
@@ -136,6 +148,8 @@ const SETTINGS_SCHEMA = {
   RSI_SHORT_MIN:         { type:"number", min:10,   max:60,  set:v=>RSI_SHORT_MIN=v },
   DIRECTION_COOLDOWN:    { type:"enum",   values:["ON","OFF"], set:v=>DIRECTION_COOLDOWN=v },
   DIRECTION_COOLDOWN_MINS:{ type:"number",min:5,   max:240, integer:true, set:v=>DIRECTION_COOLDOWN_MINS=v },
+  LOSS_REENTRY_COOLDOWN_MINS:{ type:"number",min:0,max:240, integer:true, set:v=>LOSS_REENTRY_COOLDOWN_MINS=v },
+  MAX_SAME_DIRECTION_TRADES_DAY:{ type:"number",min:1,max:20, integer:true, set:v=>MAX_SAME_DIRECTION_TRADES_DAY=v },
   MARKET_MODE_AUTO:      { type:"enum",   values:["ON","OFF"], set:v=>MARKET_MODE_AUTO=v },
   MARKET_MODE_OVERRIDE:  { type:"enum",   values:["","TREND","NEUTRAL","CHOP"], set:v=>MARKET_MODE_OVERRIDE=v },
   SIGNAL_SCAN_MINS:      { type:"number", min:5, max:30, integer:true, set:v=>SIGNAL_SCAN_MINS=snapTo5(v) },
@@ -155,11 +169,11 @@ function getSettingsSnapshot(){
     RISK_DOLLARS, RISK_PER_TRADE, MAX_DAILY_LOSS, PREMIUM_STOP_PCT,
     TP1_MULTIPLIER, TP1_MIN_MULT, TP1_MAX_MULT,
     TRAIL_TRIGGER_PCT, TRAIL_DISTANCE_PCT,
-    TRAIL_TRIGGER_DOLLARS, TRAIL_DISTANCE_DOLLARS, TIME_PROGRESS_EXIT_MINS,
-    LATE_EXPIRY_TARGET_DELTA, MAX_OPTION_SPREAD_PCT,
+    TRAIL_TRIGGER_DOLLARS, TRAIL_DISTANCE_DOLLARS, TIME_PROGRESS_EXIT_MINS, TIME_PROGRESS_REQUIRED_PCT,
+    LATE_EXPIRY_TARGET_DELTA, MAX_OPTION_SPREAD_PCT, SHORT_PREMIUM_STOP_PCT,
     GEX_BUFFER, GEX_OBSERVATION_ONLY, SIGNAL_MODE, MAX_TRADES_DAY,
     RSI_LONG_MAX, RSI_SHORT_MIN,
-    DIRECTION_COOLDOWN, DIRECTION_COOLDOWN_MINS,
+    DIRECTION_COOLDOWN, DIRECTION_COOLDOWN_MINS, LOSS_REENTRY_COOLDOWN_MINS, MAX_SAME_DIRECTION_TRADES_DAY,
     MARKET_MODE_AUTO, MARKET_MODE_OVERRIDE,
     SIGNAL_SCAN_MINS, GEX_REFRESH_MINS, POST_TP1_COOLDOWN_MINS,
     REVERSAL_BLOCK, PATH_RESIST_BLOCK, WALL_HARD_BLOCK,
@@ -362,8 +376,11 @@ function strategyConfigSnapshot(expiryDte=2){
     expiry_dte:expiryDte, strike_selection:"immediate-directional-$1",
     signal_mode:SIGNAL_MODE, market_mode_auto:MARKET_MODE_AUTO,
     gex_execution_mode:GEX_OBSERVATION_ONLY === "ON" ? "observation_only" : "gated",
-    premium_stop_pct:PREMIUM_STOP_PCT, trail_trigger_pct:TRAIL_TRIGGER_PCT,
-    trail_distance_pct:TRAIL_DISTANCE_PCT, time_progress_exit_mins:TIME_PROGRESS_EXIT_MINS,
+    premium_stop_pct:PREMIUM_STOP_PCT, short_premium_stop_pct:SHORT_PREMIUM_STOP_PCT,
+    trail_trigger_pct:TRAIL_TRIGGER_PCT, trail_distance_pct:TRAIL_DISTANCE_PCT,
+    time_progress_exit_mins:TIME_PROGRESS_EXIT_MINS, time_progress_required_pct:TIME_PROGRESS_REQUIRED_PCT,
+    loss_reentry_cooldown_mins:LOSS_REENTRY_COOLDOWN_MINS,
+    max_same_direction_trades_day:MAX_SAME_DIRECTION_TRADES_DAY,
     late_expiry_target_delta:LATE_EXPIRY_TARGET_DELTA, max_option_spread_pct:MAX_OPTION_SPREAD_PCT,
   };
 }
@@ -375,6 +392,7 @@ function decisionMeta(fired, reason=""){
   if(/no rsi|rsi /.test(r)) return {stage:"signal",code:"SIGNAL_RSI"};
   if(/ema/.test(r)) return {stage:"signal",code:"SIGNAL_EMA"};
   if(/lockout/.test(r)) return {stage:"risk",code:"RISK_DIRECTION_LOCKOUT"};
+  if(/direction trade cap/.test(r)) return {stage:"risk",code:"RISK_DIRECTION_TRADE_CAP"};
   if(/cooldown/.test(r)) return {stage:"risk",code:"RISK_COOLDOWN"};
   if(/macro/.test(r)) return {stage:"macro",code:"MACRO_EVENT_WINDOW"};
   if(/chex/.test(r)) return {stage:"gex",code:"GEX_CHEX"};
@@ -481,12 +499,39 @@ function saveSignalToDB(sig, indicators, fired, blockedReason) {
       strategy_config:sig.strategyConfig||strategyConfigSnapshot(),
       signal_checks:  indicators.decisionChecks||null,
       market_intel:   indicators.marketIntel||null,
+      entry_execution:sig.entryExecution||null,
+      order_outcome:  sig.orderOutcome||null,
+      option_symbol:  sig.optionSymbol||null,
+      expiry_dte:     sig.expiryDte??null,
+      expiry_selection:sig.expirySelection||null,
+      expiry_candidates:sig.expiryCandidates||null,
       decision_stage: decision.stage,
       decision_code:  decision.code,
       fired:          fired?1:0,
       blocked_reason: blockedReason||null,
     });
   } catch(e) { log("DB ERR","saveSignalToDB: "+e.message); return null; }
+}
+
+// A fired signal is written before its order is submitted. Update that same
+// durable row as the order moves through sent, filled, cancelled, or failed so
+// a missing trade row is always explainable without volatile logs.
+function updateSignalOrderJournal(sig){
+  if(!sig?._dbId) return;
+  try{
+    const signals=loadDB("signals");
+    const row=signals.find(s=>s.id===sig._dbId || s.journal_id===sig.journalId);
+    if(!row) return;
+    row.entry_execution=sig.entryExecution||row.entry_execution||null;
+    row.order_outcome=sig.orderOutcome||row.order_outcome||null;
+    row.order_status=sig.status||row.order_status||null;
+    row.option_symbol=sig.optionSymbol||row.option_symbol||null;
+    row.expiry_dte=sig.expiryDte??row.expiry_dte??null;
+    row.expiry_selection=sig.expirySelection||row.expiry_selection||null;
+    row.expiry_candidates=sig.expiryCandidates||row.expiry_candidates||null;
+    row.order_updated_at=new Date().toISOString();
+    saveDB("signals",signals);
+  }catch(e){ log("DB ERR","updateSignalOrderJournal: "+e.message); }
 }
 
 function saveTradeToDB(trade, signalDbId, indicators) {
@@ -531,6 +576,7 @@ function saveTradeToDB(trade, signalDbId, indicators) {
       time_progress_exit:{
         limit_mins: trade.timeProgressExitMins??null,
         target_price: trade.timeProgressTargetPrice??null,
+        required_pct: trade.timeProgressRequiredPct??null,
         exited: trade.closeReason==="TIME_PROGRESS_EXIT",
       },
       outcome:        trade.outcome||null,
@@ -556,6 +602,7 @@ function saveTradeToDB(trade, signalDbId, indicators) {
       signal_mode:    SIGNAL_MODE,
       market_mode:    MARKET_MODE,
       mode_at_fill:   trade.modeAtFill||null,
+      expiry_candidates:trade.expiryCandidates||null,
       strategy_config:trade.strategyConfig||strategyConfigSnapshot(),
       // Captured quotes and actual order fills make execution drag measurable from
       // the journal rather than estimated with a blanket slippage assumption.
@@ -1868,17 +1915,19 @@ async function selectEntryExpiry(strike,right){
     const date=await getTradingDayOffset(dte), symbol=buildSymbol(strike,right,date), quote=await getOptionQuote(symbol);
     choices.push({dte,date,symbol,quote,delta:quote?.delta??null});
   }
-  if(!late) return choices[0];
+  const journalChoices=choices.map(c=>({dte:c.dte,expiry:yyyymmdd(c.date),symbol:c.symbol,
+    delta:c.delta??null,bid:c.quote?.bid??null,ask:c.quote?.ask??null,spread_pct:c.quote?.spreadPct??null}));
+  if(!late) return {...choices[0],choices:journalChoices};
   const withDelta=choices.filter(c=>Number.isFinite(c.delta));
   if(withDelta.length){
     withDelta.sort((a,b)=>Math.abs(Math.abs(a.delta)-LATE_EXPIRY_TARGET_DELTA)-Math.abs(Math.abs(b.delta)-LATE_EXPIRY_TARGET_DELTA)||b.dte-a.dte);
     const chosen=withDelta[0];
     log("EXPIRY","Late entry: T+"+chosen.dte+" selected (delta "+Math.abs(chosen.delta).toFixed(2)+", target "+LATE_EXPIRY_TARGET_DELTA.toFixed(2)+")");
-    return chosen;
+    return {...chosen,choices:journalChoices};
   }
   const fallback=choices.find(c=>c.dte===2)||choices[choices.length-1];
   log("EXPIRY","Late entry: T+2 retained — option greeks unavailable for T+1/T+2 delta comparison");
-  return fallback;
+  return {...fallback,choices:journalChoices};
 }
 async function captureExitQuote(trade){
   if(!trade?.optionSymbol) return null;
@@ -1895,6 +1944,18 @@ function recordExitFill(trade, fillPrice){
   trade.exitExecution.filled_at=new Date().toISOString();
   trade.exitExecution.fill_vs_bid=(q?.bid!=null&&fillPrice!=null) ? +((fillPrice-q.bid).toFixed(4)) : null;
   trade.exitExecution.fill_vs_mid=(q?.mid!=null&&fillPrice!=null) ? +((fillPrice-q.mid).toFixed(4)) : null;
+}
+
+// A losing attempt is evidence against an immediate retry in the same direction.
+// Preserve the longest existing direction hold (for example, the two-stop guard).
+function applyLossReentryCooldown(signal,pnl,reason){
+  if(!(Number.isFinite(pnl) && pnl<0) || LOSS_REENTRY_COOLDOWN_MINS<=0) return;
+  const dir=signal?.direction;
+  if(dir!=="LONG"&&dir!=="SHORT") return;
+  const until=Date.now()+LOSS_REENTRY_COOLDOWN_MINS*60000;
+  dirCooldownUntil[dir]=Math.max(dirCooldownUntil[dir]||0,until);
+  dirCooldownReason[dir]=reason||"losing exit";
+  log("SAFETY","Direction cooldown: "+dir+" blocked for "+LOSS_REENTRY_COOLDOWN_MINS+" min after "+dirCooldownReason[dir]);
 }
 
 // ── Position close ────────────────────────────────────────────────────────────
@@ -1950,6 +2011,7 @@ async function manualCloseSignal(signal){
   signal.durationMin=signal.entryTime?((Date.now()-signal.entryTime)/60000).toFixed(1):null;
   signal.outcome=pnl==null?"UNKNOWN":(pnl>=0?"WIN":"LOSS");
   if(pnl!=null){ sessionPnL+=pnl; if(pnl<0) dailyLoss+=Math.abs(pnl); }
+  applyLossReentryCooldown(signal,pnl,"manual losing exit");
   saveTradeToDB(signal,signal._dbId,signal.indicators||{});
   broadcast({type:"signal_update",id:signal.id,status:"MANUAL_CLOSED",closeReason:"MANUAL_CLOSE",pnl,closePrice:exitPx});
   log("MANUAL","Closed "+signal.optionSymbol+" @ "+(exitPx!=null?"$"+exitPx:"unknown price")+(pnl!=null?" | PnL $"+pnl.toFixed(2):" | PnL unknown")+" — journaled");
@@ -2089,6 +2151,7 @@ function startMonitor(signal, indicators) {
         signal.closeReason="VWAP_TREND_EXIT"; signal.durationMin=((Date.now()-entryTime)/60000).toFixed(1);
         signal.outcome=pnl>=0?"WIN":"LOSS";
         sessionPnL+=pnl; dailyLoss+=Math.abs(Math.min(0,pnl));
+        applyLossReentryCooldown(signal,pnl,"VWAP losing exit");
         broadcast({type:"signal_update",id:signal.id,status:"STOPPED",closeReason:"VWAP_TREND_EXIT",pnl});
         saveTradeToDB(signal,signal._dbId,indicators);
         return;
@@ -2104,7 +2167,8 @@ function startMonitor(signal, indicators) {
         signal.status="STOPPED"; signal.closePnl=pnl; signal.closePrice=exitPx;
         signal.closeReason="TIME_PROGRESS_EXIT"; signal.durationMin=elapsedMinutes.toFixed(1); signal.outcome=pnl>=0?"WIN":"LOSS";
         sessionPnL+=pnl; dailyLoss+=Math.abs(Math.min(0,pnl));
-        log("TIME EXIT",signal.optionSymbol+" closed @ $"+exitPx+" after "+elapsedMinutes.toFixed(1)+"m without reaching trail trigger $"+signal.timeProgressTargetPrice+" | peak $"+signal.maxPrice+" ("+signal.maxPnlPct+"%)");
+        applyLossReentryCooldown(signal,pnl,"time-progress losing exit");
+        log("TIME EXIT",signal.optionSymbol+" closed @ $"+exitPx+" after "+elapsedMinutes.toFixed(1)+"m without reaching +"+(signal.timeProgressRequiredPct*100).toFixed(0)+"% progress target $"+signal.timeProgressTargetPrice+" | peak $"+signal.maxPrice+" ("+signal.maxPnlPct+"%)");
         broadcast({type:"signal_update",id:signal.id,status:"STOPPED",closeReason:"TIME_PROGRESS_EXIT",pnl});
         saveTradeToDB(signal,signal._dbId,indicators);
         return;
@@ -2145,6 +2209,7 @@ function startMonitor(signal, indicators) {
             if(dirStops[dir]>=2 && DIRECTION_COOLDOWN==="ON"){
               const cdMins = MARKET_MODE_AUTO==="ON" ? getModeParams().cooldownMins : DIRECTION_COOLDOWN_MINS;
               dirCooldownUntil[dir]=Date.now()+cdMins*60000;
+              dirCooldownReason[dir]="two consecutive fixed stops";
               log("SAFETY","Direction cooldown: "+dir+" blocked for "+cdMins+" min after "+dirStops[dir]+" consecutive stops [mode:"+MARKET_MODE+"]");
             }
           }
@@ -2154,6 +2219,7 @@ function startMonitor(signal, indicators) {
           if(dir==="LONG"||dir==="SHORT") dirStops[dir]=0;
         }
         sessionPnL+=pnl; dailyLoss+=Math.abs(Math.min(0,pnl));
+        applyLossReentryCooldown(signal,pnl,"stop loss");
         // Daily per-direction loss circuit breaker: count ANY losing close (trailing or not)
         // and lock the direction for the day once it hits the cap.
         if(pnl<0 && (signal.direction==="LONG"||signal.direction==="SHORT")){
@@ -2208,6 +2274,10 @@ async function executeTrade(direction, price, indicators, gexResult) {
     log("GUARD","Max "+effectiveMaxTrades+" trades/day reached"+(MAX_TRADES_DAY===0&&GEX_OBSERVATION_ONLY!=="ON"?" (auto: DEX="+((gexCache?.dex||0)/1e9).toFixed(0)+"B, PnL $"+sessionPnL.toFixed(0)+")":""));
     return;
   }
+  if((dirTradesToday[direction]||0)>=MAX_SAME_DIRECTION_TRADES_DAY){
+    log("GUARD","Direction trade cap reached: "+direction+" "+dirTradesToday[direction]+"/"+MAX_SAME_DIRECTION_TRADES_DAY+" today");
+    return;
+  }
   if(dailyLoss>=ACCOUNT_SIZE*MAX_DAILY_LOSS){log("GUARD","Daily loss limit reached");return;}
 
   const right = direction==="LONG"?"C":"P";
@@ -2236,6 +2306,7 @@ async function executeTrade(direction, price, indicators, gexResult) {
     flagAtEntry: indicators.flag||null,
     expiry:      yyyymmdd(date), expiryDte:expiryChoice.dte,
     expirySelection:isLateEntry()?"late-delta":"standard-t+2", optionDelta:expiryChoice.delta,
+    expiryCandidates:expiryChoice.choices||null,
     is2DTE:      expiryChoice.dte===2,
     riskBudget:getRiskBudget(),
     contracts:null, midPrice:null, totalCost:null,
@@ -2288,7 +2359,9 @@ async function executeTrade(direction, price, indicators, gexResult) {
     if(!quote||quote.ask<0.05||quote.ask>50) throw new Error("No valid quote for immediate 2DTE strike");
     if(quote.spreadPct>MAX_OPTION_SPREAD_PCT) throw new Error("SAFETY: option spread "+(quote.spreadPct*100).toFixed(1)+"% exceeds "+(MAX_OPTION_SPREAD_PCT*100).toFixed(1)+"% cap");
     const mpForRisk=MARKET_MODE_AUTO==="ON"?getModeParams():null;
-    const plannedStopPct=(mpForRisk?.premiumStopPct&&quote.ask>0.70)?mpForRisk.premiumStopPct:PREMIUM_STOP_PCT;
+    const directionStopCap=direction==="SHORT" ? Math.min(PREMIUM_STOP_PCT,SHORT_PREMIUM_STOP_PCT) : PREMIUM_STOP_PCT;
+    const plannedStopPct=(mpForRisk?.premiumStopPct&&quote.ask>0.70)
+      ? Math.min(mpForRisk.premiumStopPct,directionStopCap) : directionStopCap;
     const plannedStop=parseFloat((quote.ask*(1-plannedStopPct)).toFixed(2));
     let contracts=calcContracts(quote.ask);
     if(contracts<1) throw new Error("SAFETY: configured risk-per-trade budget is below one option contract");
@@ -2310,6 +2383,8 @@ async function executeTrade(direction, price, indicators, gexResult) {
       time_in_force:"day", client_order_id:"spxcmd_"+sig.id,
     });
     sig.entryExecution.order_id=order.id||null;
+    sig.orderOutcome={status:"SUBMITTED",order_id:order.id||null,submitted_at:new Date().toISOString(),requested_contracts:contracts};
+    updateSignalOrderJournal(sig);
 
     sig.contracts=contracts; sig.midPrice=quote.mid; sig.totalCost=totalCost;
     sig.status="SENT";
@@ -2329,8 +2404,13 @@ async function executeTrade(direction, price, indicators, gexResult) {
         log("ORDER","Partial fill "+fq+"/"+contracts+" before cancel — monitoring as position");
         filled={ filled_avg_price: final.filled_avg_price||quote.ask };
         contracts=fq; sig.contracts=fq;
+        sig.orderOutcome={status:"PARTIAL_FILL",order_id:order.id||null,requested_contracts:parseInt(order.qty||contracts),filled_contracts:fq,
+          reason:"Partially filled before 60-second cancellation",cancelled_at:new Date().toISOString()};
       } else {
         sig.status="CANCELLED";
+        sig.orderOutcome={status:"NO_FILL_CANCELLED",order_id:order.id||null,requested_contracts:contracts,filled_contracts:0,
+          reason:"No fill within 60 seconds; order cancelled",broker_status:final?.status||null,cancelled_at:new Date().toISOString()};
+        updateSignalOrderJournal(sig);
         broadcast({type:"signal_update",id:sig.id,status:"CANCELLED"});
         log("ORDER","No fill — order cancelled, no position");
         return;
@@ -2348,8 +2428,9 @@ async function executeTrade(direction, price, indicators, gexResult) {
     const mp = MARKET_MODE_AUTO==="ON" ? getModeParams() : null;
     // Premium-conditional stop: only tighten TREND stop if fill > $0.70
     // (below $0.70, 15% = ~$0.10 — narrower than typical 0DTE bid-ask spread, gets stopped by noise)
+    const directionStopCapAtFill=direction==="SHORT" ? Math.min(PREMIUM_STOP_PCT,SHORT_PREMIUM_STOP_PCT) : PREMIUM_STOP_PCT;
     const effectiveStopPct = (mp?.premiumStopPct && sig.fillPrice > 0.70)
-      ? mp.premiumStopPct : PREMIUM_STOP_PCT;
+      ? Math.min(mp.premiumStopPct,directionStopCapAtFill) : directionStopCapAtFill;
     const effectiveTrailTriggerPct  = mp?.trailTriggerPct  ?? TRAIL_TRIGGER_PCT;
     const effectiveTrailDistancePct = mp?.trailDistancePct ?? TRAIL_DISTANCE_PCT;
 
@@ -2360,6 +2441,7 @@ async function executeTrade(direction, price, indicators, gexResult) {
 
     // Freeze onto signal so monitor uses same params regardless of future mode changes
     sig.stopPct          = effectiveStopPct;
+    sig.shortStopCapPct  = direction==="SHORT" ? SHORT_PREMIUM_STOP_PCT : null;
     sig.trailTriggerPct  = effectiveTrailTriggerPct;
     sig.trailDistancePct = effectiveTrailDistancePct;
     sig.modeAtFill       = mp ? (MARKET_MODE_OVERRIDE || MARKET_MODE) : "NEUTRAL";
@@ -2376,17 +2458,24 @@ async function executeTrade(direction, price, indicators, gexResult) {
     sig.stopPrice=stop; sig.tp1Price=tp1; sig.status="FILLED";
     sig.entryTime=Date.now();
     sig.timeProgressExitMins=TIME_PROGRESS_EXIT_MINS;
-    sig.timeProgressTargetPrice=tp1;
+    sig.timeProgressRequiredPct=TIME_PROGRESS_REQUIRED_PCT;
+    sig.timeProgressTargetPrice=parseFloat((sig.fillPrice*(1+TIME_PROGRESS_REQUIRED_PCT)).toFixed(2));
+    sig.orderOutcome={status:"FILLED",order_id:order.id||null,requested_contracts:parseInt(order.qty||sig.contracts),filled_contracts:sig.contracts,
+      fill_price:sig.fillPrice,filled_at:sig.entryExecution.filled_at};
     tradesDay++;
+    dirTradesToday[direction]=(dirTradesToday[direction]||0)+1;
+    updateSignalOrderJournal(sig);
 
     broadcast({type:"signal_update",id:sig.id,status:"FILLED",fillPrice:sig.fillPrice,stopPrice:stop,tp1Price:tp1,modeAtFill:sig.modeAtFill,stopPct:effectiveStopPct});
-    log("FILL","Filled @ $"+sig.fillPrice+" | stop $"+stop+" ("+Math.round(effectiveStopPct*100)+"%) | tp1 $"+tp1+" | time exit "+TIME_PROGRESS_EXIT_MINS+"m | R:R "+((tp1-sig.fillPrice)/(sig.fillPrice-stop)).toFixed(1)+":1 | mode:"+sig.modeAtFill);
+    log("FILL","Filled @ $"+sig.fillPrice+" | stop $"+stop+" ("+Math.round(effectiveStopPct*100)+"%) | trail $"+tp1+" | progress +"+(TIME_PROGRESS_REQUIRED_PCT*100).toFixed(0)+"% by "+TIME_PROGRESS_EXIT_MINS+"m | mode:"+sig.modeAtFill);
     log("EXIT","Price monitor active — exits via DELETE /v2/positions (no sell orders)");
 
     startMonitor(sig, indicators);
   }catch(e){
-    sig.status="PENDING";
-    broadcast({type:"signal_update",id:sig.id,status:"PENDING"});
+    sig.status="FAILED";
+    sig.orderOutcome={status:"ENTRY_FAILED",order_id:sig.entryExecution?.order_id||null,reason:e.message,failed_at:new Date().toISOString()};
+    updateSignalOrderJournal(sig);
+    broadcast({type:"signal_update",id:sig.id,status:"FAILED"});
     log("ERROR","Execute failed: "+e.message);
   }
 }
@@ -2410,6 +2499,8 @@ const COOLDOWN_MS = 600000; // 10 min cooldown after stop before re-entering
 // Direction-specific cooldown — block a direction after 2 consecutive losses in that direction
 const dirStops = { LONG: 0, SHORT: 0 }; // consecutive fixed-stop count per direction
 const dirCooldownUntil = { LONG: 0, SHORT: 0 }; // epoch ms until direction is unblocked
+const dirCooldownReason = { LONG: "", SHORT: "" };
+const dirTradesToday = { LONG: 0, SHORT: 0 };
 
 // ── Market Mode Classifier ─────────────────────────────────────────────────────
 // Fetches prior-session daily bars once at startup — gives overnight gap + 5-day ADR.
@@ -2696,13 +2787,22 @@ async function runSignalEngine() {
       scanActive=false;return;
     }
 
+    if((dirTradesToday[eval_result.direction]||0)>=MAX_SAME_DIRECTION_TRADES_DAY){
+      const reason="DIRECTION TRADE CAP: "+eval_result.direction+" reached "+MAX_SAME_DIRECTION_TRADES_DAY+" entries today";
+      log("SCAN",reason);
+      saveSignalToDB({direction:eval_result.direction,spyEntry:currentPrice,gexTarget:null,strength:eval_result.strength},
+        {...ind,decisionChecks:{passed:eval_result.passed,failed:eval_result.failed}},false,reason);
+      scanActive=false;return;
+    }
+
     // Direction-specific cooldown check
     if(DIRECTION_COOLDOWN==="ON"){
       const cd=dirCooldownUntil[eval_result.direction]||0;
       if(Date.now()<cd){
         const remain=Math.ceil((cd-Date.now())/60000);
-        log("SCAN","Direction cooldown: "+eval_result.direction+" blocked ("+remain+" min) — 2 consecutive stops");
-        saveSignalToDB({direction:eval_result.direction,spyEntry:currentPrice,gexTarget:null,strength:eval_result.strength},{...ind,decisionChecks:{passed:eval_result.passed,failed:eval_result.failed}},false,"COOLDOWN: "+eval_result.direction+" blocked "+remain+"m after 2 stops");
+        const why=dirCooldownReason[eval_result.direction]||"recent loss";
+        log("SCAN","Direction cooldown: "+eval_result.direction+" blocked ("+remain+" min) — "+why);
+        saveSignalToDB({direction:eval_result.direction,spyEntry:currentPrice,gexTarget:null,strength:eval_result.strength},{...ind,decisionChecks:{passed:eval_result.passed,failed:eval_result.failed}},false,"COOLDOWN: "+eval_result.direction+" blocked "+remain+"m after "+why);
         scanActive=false;return;
       }
     }
@@ -2788,7 +2888,8 @@ async function recoverPositions(){
       const right=pos.symbol[9];
       const dir=right==="C"?"LONG":"SHORT";
       const contracts=parseInt(pos.qty||1);
-      const stop=parseFloat((avgEntry*(1-PREMIUM_STOP_PCT)).toFixed(2));
+      const recoveryStopPct=dir==="SHORT" ? Math.min(PREMIUM_STOP_PCT,SHORT_PREMIUM_STOP_PCT) : PREMIUM_STOP_PCT;
+      const stop=parseFloat((avgEntry*(1-recoveryStopPct)).toFixed(2));
       const tp1=calcTP1(avgEntry);
       const recovered={
         id:Date.now(),
@@ -2801,6 +2902,10 @@ async function recoverPositions(){
         // GEX walls at entry are genuinely lost on recovery, so ENTRY/TRAIL/WALL stay blank.
         spyEntry:null, stop: liveInd.orbLow ?? null, tp1:null, tp2:null,
         stopPrice:stop, tp1Price:tp1,
+        stopPct:recoveryStopPct, shortStopCapPct:dir==="SHORT"?SHORT_PREMIUM_STOP_PCT:null,
+        timeProgressExitMins:TIME_PROGRESS_EXIT_MINS,
+        timeProgressRequiredPct:TIME_PROGRESS_REQUIRED_PCT,
+        timeProgressTargetPrice:parseFloat((avgEntry*(1+TIME_PROGRESS_REQUIRED_PCT)).toFixed(2)),
         status:"FILLED", trigger:"Recovered on restart",
         is2DTE:true, expiry:pos.symbol.slice(3,9),
         confidence:"MEDIUM",
@@ -2809,6 +2914,7 @@ async function recoverPositions(){
       };
       signalHistory.unshift(recovered);
       tradesDay++; // an open position is a trade taken today but not yet in the trades DB
+      dirTradesToday[dir]=(dirTradesToday[dir]||0)+1;
       log("RECOVER","Re-monitoring "+pos.symbol+" x"+contracts+" @ $"+avgEntry+" | stop $"+stop);
       startMonitor(recovered, recovered.indicators);
     }
@@ -2853,6 +2959,8 @@ function reconstructDayState(){
     dirLossesToday = { LONG:0, SHORT:0 };
     for(const t of todays){ if(t.pnl<0 && (t.direction==="LONG"||t.direction==="SHORT")) dirLossesToday[t.direction]++; }
     dirLockedToday = { LONG: dirLossesToday.LONG>=MAX_DIR_LOSSES_DAY, SHORT: dirLossesToday.SHORT>=MAX_DIR_LOSSES_DAY };
+    dirTradesToday.LONG=todays.filter(t=>t.direction==="LONG").length;
+    dirTradesToday.SHORT=todays.filter(t=>t.direction==="SHORT").length;
     // Rebuild signalHistory (the array the dashboard cards + stats render from) from today's
     // persisted trades — otherwise after a restart the live view shows only the 1 recovered
     // open position ("Trades today: 1") while tradesDay says 8. Map each trade row to a
@@ -2874,7 +2982,7 @@ function reconstructDayState(){
     // newest first (matches the live unshift convention); recoverPositions prepends the open one after
     signalHistory = cards.reverse();
     log("RECOVER","Day state rebuilt from "+todays.length+" trade(s) today — sessionPnL $"+sessionPnL.toFixed(2)+" | dailyLoss $"+dailyLoss.toFixed(2)+" | tradesDay "+tradesDay+
-      " | cards "+signalHistory.length+" | dir losses L:"+dirLossesToday.LONG+" S:"+dirLossesToday.SHORT+(dirLockedToday.LONG?" [LONG LOCKED]":"")+(dirLockedToday.SHORT?" [SHORT LOCKED]":""));
+      " | cards "+signalHistory.length+" | dir trades L:"+dirTradesToday.LONG+" S:"+dirTradesToday.SHORT+" | dir losses L:"+dirLossesToday.LONG+" S:"+dirLossesToday.SHORT+(dirLockedToday.LONG?" [LONG LOCKED]":"")+(dirLockedToday.SHORT?" [SHORT LOCKED]":""));
   }catch(e){ log("RECOVER ERR","reconstructDayState: "+e.message); }
 }
 
@@ -3517,6 +3625,10 @@ app.get("/status",(req,res)=>{
     optionsFeed:OPTIONS_FEED,
     realGreeks:gexCache?.hasRealGreeks||false,
     tp1Config:{mode:"trail-trigger",value:TRAIL_TRIGGER_DOLLARS>0?"$"+TRAIL_TRIGGER_DOLLARS:"+"+(TRAIL_TRIGGER_PCT*100)+"%"},
+    timeProgress:{exitMins:TIME_PROGRESS_EXIT_MINS,requiredGain:"+"+(TIME_PROGRESS_REQUIRED_PCT*100)+"%",separateFromTrail:true},
+    shortInitialStop:"max "+(SHORT_PREMIUM_STOP_PCT*100)+"% premium loss",
+    sameDirectionProtection:{maxTrades:MAX_SAME_DIRECTION_TRADES_DAY,lossCooldownMins:LOSS_REENTRY_COOLDOWN_MINS,
+      today:{LONG:dirTradesToday.LONG,SHORT:dirTradesToday.SHORT}},
     strikeSelection:"immediate $1 strike in signal direction",
     expiry:"T+2 normally; after 14:30 ET, T+1/T+2 closest eligible delta",
     strategyJournal:{strategyId:STRATEGY_ID,schemaVersion:JOURNAL_SCHEMA_VERSION,runId:STRATEGY_RUN_ID},
@@ -3566,6 +3678,8 @@ setInterval(async()=>{
       orbState=null; lastBarTime=null;
       dirStops.LONG=0; dirStops.SHORT=0;
       dirCooldownUntil.LONG=0; dirCooldownUntil.SHORT=0;
+      dirCooldownReason.LONG=""; dirCooldownReason.SHORT="";
+      dirTradesToday.LONG=0; dirTradesToday.SHORT=0;
       dirLossesToday.LONG=0; dirLossesToday.SHORT=0;
       dirLockedToday.LONG=false; dirLockedToday.SHORT=false;
       lastStopTime=0; lastTP1Time=0;
