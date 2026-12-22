@@ -57,7 +57,7 @@ const ALPACA_DATA      = "https://data.alpaca.markets";
 // they can never drift apart again (the banner was stale at v11.8 while the app was v11.27).
 // Bump this for every pushed production-facing change; /status and the dashboard
 // expose it so a Railway deployment can be verified without inspecting logs.
-const APP_VERSION      = "11.41-progress-cooldown-exec-journal";
+const APP_VERSION      = "11.42-gex-mapping-observation";
 // A stable cohort tag, deliberately separate from the display version. Every new
 // journal row carries it, so the 2DTE/immediate-strike strategy can be measured
 // without mixing it with the historical 0DTE/GEX-strike records.
@@ -1312,10 +1312,15 @@ function normalizeTradeEchoDealerEdge(payload){
   const raw=tradeEchoValue(payload);
   if(!raw||typeof raw!=="object") return null;
   const spot=tradeEchoNumber(tradeEchoPick(raw,["spot_price","spot","underlying_price","underlying_last","last_price","currentPrice"]));
-  const gammaFlip=tradeEchoNumber(tradeEchoPick(raw,["gamma_flip","gammaFlip","gamma_flip_level","gamma_flip_price","zero_gamma","zero_gamma_level","flip","flip_level","flipPoint"]))
+  // Dealer Edge distinguishes nearest-expiration and all-expirations levels.
+  // Use the nearest-expiration keyLevels for the existing observation field.
+  const gammaFlip=tradeEchoNumber(raw.metadata?.keyLevels?.flipPoint)
+    ??tradeEchoNumber(tradeEchoPick(raw,["gamma_flip","gammaFlip","gamma_flip_level","gamma_flip_price","zero_gamma","zero_gamma_level","flip","flip_level","flipPoint"]))
     ??tradeEchoLabeledNumber(raw,/gamma\s*flip|zero\s*gamma/i);
-  const netGex=tradeEchoNumber(tradeEchoPick(raw,["net_gex","netGamma","net_gamma"]));
-  const anchorPoint=tradeEchoNumber(tradeEchoPick(raw,["anchorPoint","anchor_point","anchor","gamma_anchor"]));
+  // Do not recursively use a ladder row's net gamma as a market-wide total.
+  const netGex=tradeEchoNumber(raw.net_gex??raw.netGamma??raw.net_gamma??raw.metadata?.net_gex??raw.metadata?.netGamma??raw.metadata?.net_gamma);
+  const anchorPoint=tradeEchoNumber(raw.metadata?.keyLevels?.anchorPoint)
+    ??tradeEchoNumber(tradeEchoPick(raw,["anchorPoint","anchor_point","anchor","gamma_anchor"]));
   let callWall=tradeEchoNumber(tradeEchoPick(raw,["call_wall","callWall","call_wall_level","call_wall_strike","call_resistance","upside_wall"]))
     ??tradeEchoLabeledNumber(raw,/call\s*wall|call\s*resistance|upside\s*wall/i);
   let putWall=tradeEchoNumber(tradeEchoPick(raw,["put_wall","putWall","put_wall_level","put_wall_strike","put_support","downside_wall"]))
@@ -1352,8 +1357,10 @@ function normalizeTradeEchoDealerEdge(payload){
   // absent on one side of price and are handled directionally at entry time.
   if(gammaFlip==null||effectiveAnchor==null) return null;
   const rating=tradeEchoNumber(tradeEchoPick(raw,["gexRating","gex_rating","rating"]));
-  const inferredNetGex=rating!=null?(rating>=4?1:rating<=2?-1:0):0;
-  return {spotPrice:spot??null,gammaFlip,anchorPoint:effectiveAnchor,netGex:netGex??inferredNetGex,regime:(netGex??inferredNetGex)>=0?"positive":"negative",callWall,putWall,
+  // Ratings describe strength, not a verified signed net-GEX value. Preserve an
+  // unknown regime until TradeEcho supplies an unambiguous aggregate or bias.
+  const regime=netGex==null?"unknown":netGex>0?"positive":netGex<0?"negative":"neutral";
+  return {spotPrice:spot??null,gammaFlip,anchorPoint:effectiveAnchor,netGex,regime,callWall,putWall,
     callWalls,putWalls,profile,defenseLines:uniqueDealerLevels.filter(x=>x.label!=="anchor"),gexRating:rating,
     zeroDteMagnet:magnet??anchorPoint??null,maxPain:magnet??anchorPoint??null,pinRisk,source:"TradeEcho MCP",hasRealGreeks:false,updatedAt:new Date().toISOString()};
 }
@@ -1362,7 +1369,7 @@ async function calcTradeEchoGEX(){
   const normalized=normalizeTradeEchoDealerEdge(result);
   if(!normalized){ log("TRADEECHO ERR","Dealer Edge response lacked required SPY GEX levels | shape: "+tradeEchoPayloadShape(result)); return null; }
   enrichWithPercentiles(normalized);
-  log("GEX","TradeEcho — Flip:$"+normalized.gammaFlip+" | CallWall:$"+normalized.callWall+" | PutWall:$"+normalized.putWall+" | Net:"+(normalized.netGex/1e9).toFixed(2)+"B");
+  log("GEX","TradeEcho — Flip:$"+normalized.gammaFlip+" | CallWall:$"+normalized.callWall+" | PutWall:$"+normalized.putWall+" | Net:"+(normalized.netGex==null?"unknown":(normalized.netGex/1e9).toFixed(2)+"B")+" | Regime:"+normalized.regime);
   broadcast({type:"gex_update",...normalized}); saveGEXSnapshot(normalized); return normalized;
 }
 

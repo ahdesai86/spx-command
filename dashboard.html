@@ -540,7 +540,7 @@ function renderSignals() {
           border-radius:5px;border:1px solid ${C.border}20;font-size:11px">
           <div style="color:${C.muted};letter-spacing:1px;margin-bottom:6px;font-size:10px">GREEK CONTEXT AT ENTRY</div>
           <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px 10px">
-            <div><span style="color:${C.dim}">GEX</span> <span style="color:${g.regime==="negative"?C.bull:C.bear}">${g.regime?.toUpperCase()||"—"}</span> <span style="color:${C.muted}">flip $${g.gammaFlip||"—"}</span></div>
+            <div><span style="color:${C.dim}">GEX</span> <span style="color:${g.regime==="negative"?C.bull:g.regime==="positive"?C.bear:C.muted}">${g.regime?.toUpperCase()||"—"}</span> <span style="color:${C.muted}">flip $${g.gammaFlip||"—"}</span></div>
             <div><span style="color:${C.dim}">DEX</span> <span style="color:${biasC}">${fmt9(g.dex)}</span>${g.dexPctRank!=null?` <span style="color:${C.dim};font-size:10px">p${g.dexPctRank}</span>`:""} <span style="color:${biasC};font-size:10px">${sig.dexBias||""}</span></div>
             <div><span style="color:${C.dim}">VEX</span> <span style="color:${g.vexPctRank>=80?C.bull:g.vexPctRank<=20?C.bear:C.textDim}">${fmt9(g.vex)}</span>${g.vexPctRank!=null?` <span style="color:${C.dim};font-size:10px">p${g.vexPctRank} ${g.vexLabel||""}</span>`:""}</div>
             <div><span style="color:${C.dim}">CHEX</span> <span style="color:${C.textDim}">${fmt6(g.chex)}</span>${g.chexPctRank!=null?` <span style="color:${C.dim};font-size:10px">p${g.chexPctRank}</span>`:""}</div>
@@ -595,7 +595,7 @@ function renderGEXPanel() {
     return;
   }
 
-  const isPos=gex.regime==="positive", rc=isPos?C.bull:C.bear, spot=gex.spotPrice||0;
+  const isPos=gex.regime==="positive", isNeg=gex.regime==="negative", rc=isPos?C.bull:isNeg?C.bear:C.muted, spot=gex.spotPrice||0;
   const walls=[...(gex.callWalls||[]).map(w=>({...w,type:"call"})),
     ...(gex.putWalls||[]).map(w=>({...w,type:"put"}))].sort((a,b)=>b.price-a.price);
   const maxG=Math.max(...walls.map(w=>w.gex),1);
@@ -615,7 +615,7 @@ function renderGEXPanel() {
       </div>
     </div>
     <div style="padding:6px 0;margin-bottom:10px;color:${rc};font-size:14px">
-      ${isPos?"▲ POSITIVE — range bound · price pulls to walls":"▼ NEGATIVE — trending · moves amplified"}
+      ${isPos?"▲ POSITIVE — range bound · price pulls to walls":isNeg?"▼ NEGATIVE — trending · moves amplified":gex.regime==="neutral"?"NEUTRAL — verified aggregate is zero":"REGIME UNKNOWN — no verified signed aggregate"}
     </div>
     ${walls.map((w,i)=>{
       const isCall=w.type==="call", color=isCall?C.bull:C.bear;
@@ -656,7 +656,7 @@ function renderGEXSummary() {
     el.innerHTML = `<div style="color:${C.dim};font-size:14px;text-align:center;padding:8px 0">9:25 AM ET</div>`;
     return;
   }
-  const isPos=gex.regime==="positive", rc=isPos?C.bull:C.bear;
+  const isPos=gex.regime==="positive", rc=isPos?C.bull:gex.regime==="negative"?C.bear:C.muted;
   const grid = [["REGIME",(gex.regime||"").toUpperCase(),rc],["FLIP","$"+(gex.gammaFlip||0),C.yellow],
     ["NET",fgex(gex.netGex),rc],["SPY","$"+(gex.spotPrice||0).toFixed(2),C.text]];
 
